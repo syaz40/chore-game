@@ -1,0 +1,12 @@
+# Dependabot (keputusan pemilik 10-12-2026 "Harian + gabung auto patch", semua repo tanpa kecuali).
+# Repo ini tiada pakej dan tiada CI; hanya tindakan GitHub dalam aliran gabung auto dipantau.
+# Patch/minor digabung terus (TANPA_CI). Major menunggu pemilik.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule: { interval: "daily", time: "03:00", timezone: "Asia/Kuala_Lumpur" }
+    open-pull-requests-limit: 3
+    groups:
+      tindakan-github:
+        update-types: ["patch", "minor"]
