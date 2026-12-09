@@ -1,0 +1,108 @@
+name: Gabung auto Dependabot (patch/minor)
+
+# Keputusan pemilik 10-12-2026 "Harian + gabung auto patch" (semua repo GitHub, tanpa kecuali):
+# 1) Bila Dependabot buka/kemas kini PR: label `gabung-auto` jika patch/minor sahaja.
+# 2) Bila aliran CI PR selesai dan SEMUA semakan wajib lulus: gabung (squash) PR berlabel itu.
+#    Jika KERAH diisi dan PR mengubah fail yang dinaikkan, cetus aliran naik laman melalui workflow_dispatch
+#    (gabungan oleh GITHUB_TOKEN tidak mencetuskan aliran push).
+# Versi utama (major) tidak dilabel dan menunggu keputusan pemilik.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gabung-auto-dependabot-${{ github.event.pull_request.number || github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+env:
+  # Nama semakan (check run) yang WAJIB lulus, dipisah baris baharu.
+  WAJIB: |-
+    
+  # Fail aliran naik laman untuk dicetus selepas gabung (kosong = tiada) dan input-nya (JSON).
+  KERAH: ""
+  KERAH_INPUT: ''
+  # Regex laluan fail yang perlu naik laman jika berubah.
+  LALUAN_KERAH: '^$'
+  # "ya" HANYA bagi repo tanpa CI dan tanpa naik laman automatik: PR patch/minor digabung terus selepas dilabel.
+  TANPA_CI: "ya"
+
+jobs:
+  label:
+    name: Label patch/minor
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+      contents: write # write hanya bagi repo TANPA_CI (gabung terus)
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@21025c705c08248db411dc16f3619e6b5f9ea21a # v2.5.0
+      - name: Tambah label gabung-auto (patch/minor sahaja)
+        if: steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          JENIS: ${{ steps.meta.outputs.update-type }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/labels" -f name=gabung-auto -f color=0e8a16 -f description="Dependabot patch/minor: digabung automatik selepas CI lulus" >/dev/null 2>&1 || true
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/labels" -f "labels[]=gabung-auto" >/dev/null
+          echo "PR #${PR} dilabel gabung-auto (${JENIS})."
+      - name: Gabung terus (repo tanpa CI sahaja)
+        if: env.TANPA_CI == 'ya' && (steps.meta.outputs.update-type == 'version-update:semver-patch' || steps.meta.outputs.update-type == 'version-update:semver-minor')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" -f merge_method=squash -f sha="$SHA" >/dev/null
+          echo "PR #${PR} digabung (repo tanpa CI)."
+
+  gabung:
+    name: Gabung PR Dependabot
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Cari PR, semak label & semakan wajib, gabung
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CABANG: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${CABANG}" --jq '.[0].number // empty')
+          if [ -z "$PR" ]; then echo "Tiada PR terbuka untuk ${CABANG}."; exit 0; fi
+          DATA=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}")
+          PENULIS=$(echo "$DATA" | jq -r '.user.login')
+          KEPALA=$(echo "$DATA" | jq -r '.head.sha')
+          LABEL=$(echo "$DATA" | jq -r '[.labels[].name] | index("gabung-auto") != null')
+          if [ "$PENULIS" != "dependabot[bot]" ] || [ "$LABEL" != "true" ] || [ "$KEPALA" != "$SHA" ]; then
+            echo "Langkau PR #${PR} (penulis=${PENULIS}, label=${LABEL}, kepala sepadan=$([ "$KEPALA" = "$SHA" ] && echo ya || echo tidak))."; exit 0
+          fi
+          SEMAKAN=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100")
+          while IFS= read -r NAMA; do
+            [ -z "$NAMA" ] && continue
+            HASIL=$(echo "$SEMAKAN" | jq -r --arg n "$NAMA" '[.check_runs[] | select(.name == $n)] | sort_by(.completed_at) | last | .conclusion // "tiada"')
+            if [ "$HASIL" != "success" ]; then echo "Semakan '${NAMA}' belum lulus (${HASIL}); tunggu larian seterusnya."; exit 0; fi
+          done <<< "$WAJIB"
+          GAGAL=$(echo "$SEMAKAN" | jq '[.check_runs[] | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral") | not))] | length')
+          if [ "$GAGAL" -gt 0 ]; then echo "Ada ${GAGAL} semakan lain gagal; tidak digabung."; exit 0; fi
+          FAIL=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" --jq '.[].filename')
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" -f merge_method=squash -f sha="$SHA" >/dev/null
+          echo "PR #${PR} digabung."
+          if [ -n "$KERAH" ] && echo "$FAIL" | grep -Eq "$LALUAN_KERAH"; then
+            echo "$KERAH_INPUT" | gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/${KERAH}/dispatches" --input - >/dev/null
+            echo "Aliran ${KERAH} dicetus."
+          fi
